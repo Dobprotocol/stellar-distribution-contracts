@@ -32,5 +32,6 @@ build-mainnet:
 	stellar contract optimize --wasm target/wasm32-unknown-unknown/release/soro_splitter.wasm
 	stellar contract optimize --wasm target/wasm32-unknown-unknown/release/soro_splitter_v2.wasm
 	stellar contract optimize --wasm target/wasm32-unknown-unknown/release/crowdfunding_v1.wasm
+	stellar contract optimize --wasm target/wasm32-unknown-unknown/release/collateral_vault.wasm
 
 .PHONY: all build deploy run test build-mainnet
