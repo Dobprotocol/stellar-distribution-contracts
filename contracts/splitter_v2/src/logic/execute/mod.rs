@@ -12,6 +12,7 @@ mod scheduling;
 mod transfer_shares;
 mod transfer_tokens;
 mod update_shares;
+mod upstream;
 mod withdraw_allocation;
 
 pub use claim::execute as claim;
@@ -37,3 +38,8 @@ pub use transfer_shares::execute as transfer_shares;
 pub use transfer_tokens::execute as transfer_tokens;
 pub use update_shares::execute as update_shares;
 pub use withdraw_allocation::execute as withdraw_allocation;
+pub use upstream::claim_upstream;
+pub use upstream::claim_upstream_with_proof;
+pub use upstream::keeper_distribution_snapshot;
+pub use upstream::set_keeper_addr as set_keeper;
+pub use upstream::set_upstream;

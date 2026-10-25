@@ -75,4 +75,7 @@ pub enum Error {
     InvalidProof = 44,             // Merkle proof did not verify against the round root
     NotSnapshotRound = 45,         // Round was not created with a Merkle snapshot
     ListingAlreadyExists = 46,     // Seller already has an active listing (cancel first)
+    NotUpstream = 47,              // Pool is not in this community's upstream list
+    KeeperNotSet = 48,             // No keeper configured
+    InvalidUpstream = 49,          // A pool cannot be its own upstream
 }

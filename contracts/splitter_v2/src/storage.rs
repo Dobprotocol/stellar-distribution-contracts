@@ -873,6 +873,13 @@ pub enum DataKey {
     // the new admin here; the proposed address must call `accept_admin` before
     // it takes effect, so a typo or a dead address cannot brick the pool.
     PendingAdmin,
+
+    // v2.3 — communities. A community is a pool whose own address holds shares
+    // in other pools ("upstreams") and passes their payouts on to its members.
+    // `Upstreams` is the admin-approved list `claim_upstream` may call into;
+    // `Keeper` may open snapshot rounds and nothing else.
+    Upstreams,
+    Keeper,
 }
 
 /// Proposed (not yet effective) admin — see `DataKey::PendingAdmin`.
@@ -900,4 +907,31 @@ pub fn set_require_snapshot(e: &Env, value: bool) {
 pub fn get_require_snapshot(e: &Env) -> bool {
     bump_instance(e);
     e.storage().instance().get(&DataKey::RequireSnapshot).unwrap_or(false)
+}
+
+/// v2.3 — pools this community may collect from (admin-approved).
+pub fn get_upstreams(e: &Env) -> Vec<Address> {
+    bump_instance(e);
+    e.storage().instance().get(&DataKey::Upstreams).unwrap_or(Vec::new(e))
+}
+
+pub fn set_upstreams(e: &Env, list: &Vec<Address>) {
+    bump_instance(e);
+    e.storage().instance().set(&DataKey::Upstreams, list);
+}
+
+/// v2.3 — address allowed to open snapshot rounds on the admin's behalf.
+pub fn get_keeper(e: &Env) -> Option<Address> {
+    bump_instance(e);
+    e.storage().instance().get(&DataKey::Keeper)
+}
+
+pub fn set_keeper(e: &Env, keeper: &Address) {
+    bump_instance(e);
+    e.storage().instance().set(&DataKey::Keeper, keeper);
+}
+
+pub fn clear_keeper(e: &Env) {
+    bump_instance(e);
+    e.storage().instance().remove(&DataKey::Keeper);
 }

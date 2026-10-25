@@ -13,3 +13,4 @@ mod test_pool_type;
 mod test_queries;
 mod test_scheduling;
 mod test_time_gating;
+mod test_upstream;

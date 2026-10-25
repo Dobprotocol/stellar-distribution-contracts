@@ -323,6 +323,32 @@ pub trait SplitterV2Trait {
     ///
     /// * `new_wasm_hash` - The hash of the new WASM binary
     fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), Error>;
+
+    // ========== Communities (v2.3) ==========
+
+    /// **ADMIN ONLY** Add (`enabled = true`) or remove a pool this community
+    /// collects from. Only listed pools can be called by `claim_upstream`.
+    fn set_upstream(env: Env, pool: Address, enabled: bool) -> Result<(), Error>;
+
+    /// Pools this community collects from.
+    fn get_upstreams(env: Env) -> Vec<Address>;
+
+    /// Permissionless. Claims this community's payout from a live-balance round
+    /// of an upstream pool; returns how much the community actually received.
+    fn claim_upstream(env: Env, pool: Address, round_id: u64) -> Result<i128, Error>;
+
+    /// Permissionless. Same, for a Merkle-snapshot round of the upstream.
+    fn claim_upstream_with_proof(env: Env, pool: Address, round_id: u64, balance: i128, proof: Vec<BytesN<32>>) -> Result<i128, Error>;
+
+    /// **ADMIN ONLY** Set (or clear with `None`) the keeper, an address that may
+    /// open snapshot rounds and do nothing else.
+    fn set_keeper(env: Env, keeper: Option<Address>) -> Result<(), Error>;
+
+    /// Current keeper, if any.
+    fn get_keeper(env: Env) -> Option<Address>;
+
+    /// **KEEPER ONLY** `create_distribution_snapshot` signed by the keeper.
+    fn keeper_distribution_snapshot(env: Env, token_address: Address, merkle_root: BytesN<32>) -> Result<u64, Error>;
 }
 
 #[contract]
@@ -573,5 +599,35 @@ impl SplitterV2Trait for SplitterV2 {
         ConfigDataKey::require_admin(&env)?;
         env.deployer().update_current_contract_wasm(new_wasm_hash);
         Ok(())
+    }
+
+    // ========== Communities (v2.3) ==========
+
+    fn set_upstream(env: Env, pool: Address, enabled: bool) -> Result<(), Error> {
+        execute::set_upstream(env, pool, enabled)
+    }
+
+    fn get_upstreams(env: Env) -> Vec<Address> {
+        crate::storage::get_upstreams(&env)
+    }
+
+    fn claim_upstream(env: Env, pool: Address, round_id: u64) -> Result<i128, Error> {
+        execute::claim_upstream(env, pool, round_id)
+    }
+
+    fn claim_upstream_with_proof(env: Env, pool: Address, round_id: u64, balance: i128, proof: Vec<BytesN<32>>) -> Result<i128, Error> {
+        execute::claim_upstream_with_proof(env, pool, round_id, balance, proof)
+    }
+
+    fn set_keeper(env: Env, keeper: Option<Address>) -> Result<(), Error> {
+        execute::set_keeper(env, keeper)
+    }
+
+    fn get_keeper(env: Env) -> Option<Address> {
+        crate::storage::get_keeper(&env)
+    }
+
+    fn keeper_distribution_snapshot(env: Env, token_address: Address, merkle_root: BytesN<32>) -> Result<u64, Error> {
+        execute::keeper_distribution_snapshot(env, token_address, merkle_root)
     }
 }

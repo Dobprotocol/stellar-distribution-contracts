@@ -64,7 +64,12 @@ pub fn execute_snapshot(env: Env, token_address: Address, merkle_root: BytesN<32
         return Err(Error::NotInitialized);
     }
     ConfigDataKey::require_admin(&env)?;
+    snapshot_checked(env, token_address, merkle_root)
+}
 
+/// Snapshot round after the caller's authority was checked (admin, or the
+/// v2.3 keeper).
+pub(crate) fn snapshot_checked(env: Env, token_address: Address, merkle_root: BytesN<32>) -> Result<u64, Error> {
     // AUDIT 2026-08 (S-1c). A zero root means "legacy live-balance round", which
     // is exactly what `require_snapshot` exists to forbid. Passing the zero root
     // here was a way to mint a legacy round through the snapshot entry point and
