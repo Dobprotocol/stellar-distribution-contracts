@@ -230,7 +230,7 @@ DEADLINE=$(( $(date +%s) + 120 ))
 must "cf init" "$CF" $SRC init \
     --admin "$ADMIN" --payment_token "$TUSD" \
     --price_per_share 100 --soft_cap_shares 100 --hard_cap_shares 1000 \
-    --deadline "$DEADLINE"
+    --deadline "$DEADLINE" --payout_mode 0
 echo "  campaña: $CF (deadline $DEADLINE)"
 must "sh1 contribuye 100 shares" "$CF" sh1 contribute --investor "$SH1" --shares_amount 100
 run "$CF" $SRC get_total_raised
