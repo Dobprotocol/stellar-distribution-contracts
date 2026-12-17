@@ -9,12 +9,40 @@
 //! token — admin (the splitter) mints freely, no trustlines — implementing the
 //! SEP-41 interface plus the `mint` / `set_admin` admin functions the splitter
 //! calls. Deploy one instance per pool, initialized with `admin = splitter`.
+//!
+//! ## Permissioned trades (optional, chosen once at creation)
+//!
+//! `initialize_permissioned` adds a `manager` (the pool creator) and an
+//! allowlist: shares can only be RECEIVED by an allowed address. The check sits
+//! in the token, not in the marketplace, so it covers `buy_shares`,
+//! `transfer_shares` and a plain wallet-to-wallet `transfer` alike, and the
+//! splitter needs no change. A token created with `initialize` has no manager
+//! and behaves exactly as before; neither kind can be turned into the other, so
+//! a holder always knows which rules they bought under.
+//!
+//! Only the recipient is checked. A wallet removed from the list cannot get
+//! more shares but can still sell to an allowed one, and keeps its payouts:
+//! removing somebody must not be a way to trap or confiscate their position.
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, Env, String,
+    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, Address,
+    Env, String, Vec,
 };
 
 mod test_audit_2026_08;
+mod test_permissioned;
+
+/// Numbered away from the splitter's own errors (1..), because a refusal inside
+/// `buy_shares` surfaces through the splitter and the two must not be confused.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum PermissionError {
+    /// The recipient is not on this pool's allowlist.
+    RecipientNotAllowed = 101,
+    /// The token was created without permissioned trades.
+    NotPermissioned = 102,
+}
 
 const DAY_IN_LEDGERS: u32 = 17280;
 const INSTANCE_BUMP_AMOUNT: u32 = 30 * DAY_IN_LEDGERS;
@@ -52,6 +80,10 @@ pub enum DataKey {
     Balance(Address),
     Allowance(AllowanceDataKey),
     TotalSupply,
+    /// Who edits the allowlist. Its presence is what makes a token permissioned.
+    Manager,
+    /// true = allowed, false = removed on purpose, absent = never listed.
+    Allowed(Address),
 }
 
 fn read_admin(e: &Env) -> Address {
@@ -150,6 +182,52 @@ fn spend_balance(e: &Env, addr: &Address, amount: i128) {
     write_balance(e, addr, balance - amount);
 }
 
+fn read_manager(e: &Env) -> Option<Address> {
+    e.storage().instance().get(&DataKey::Manager)
+}
+
+fn require_manager(e: &Env) -> Address {
+    match read_manager(e) {
+        Some(manager) => {
+            manager.require_auth();
+            manager
+        }
+        None => panic_with_error!(e, PermissionError::NotPermissioned),
+    }
+}
+
+fn read_allowed(e: &Env, addr: &Address) -> Option<bool> {
+    let key = DataKey::Allowed(addr.clone());
+    let allowed = e.storage().persistent().get::<DataKey, bool>(&key);
+    if allowed.is_some() {
+        e.storage()
+            .persistent()
+            .extend_ttl(&key, BALANCE_LIFETIME_THRESHOLD, BALANCE_BUMP_AMOUNT);
+    }
+    allowed
+}
+
+fn write_allowed(e: &Env, addr: &Address, allowed: bool) {
+    let key = DataKey::Allowed(addr.clone());
+    e.storage().persistent().set(&key, &allowed);
+    e.storage()
+        .persistent()
+        .extend_ttl(&key, BALANCE_LIFETIME_THRESHOLD, BALANCE_BUMP_AMOUNT);
+    e.events().publish((symbol_short!("allowed"), addr.clone()), allowed);
+}
+
+/// The pool (token admin) is always allowed: the marketplace escrows listed
+/// shares in it.
+fn can_receive(e: &Env, to: &Address) -> bool {
+    read_manager(e).is_none() || *to == read_admin(e) || read_allowed(e, to) == Some(true)
+}
+
+fn check_recipient(e: &Env, to: &Address) {
+    if !can_receive(e, to) {
+        panic_with_error!(e, PermissionError::RecipientNotAllowed);
+    }
+}
+
 #[contract]
 pub struct ParticipationToken;
 
@@ -167,12 +245,64 @@ impl ParticipationToken {
         bump_instance(&e);
     }
 
+    /// Same as `initialize`, for a pool whose shares only move to allowed
+    /// wallets. `manager` (the pool creator) edits the list and starts on it.
+    pub fn initialize_permissioned(
+        e: Env,
+        admin: Address,
+        decimal: u32,
+        name: String,
+        symbol: String,
+        manager: Address,
+    ) {
+        Self::initialize(e.clone(), admin, decimal, name, symbol);
+        e.storage().instance().set(&DataKey::Manager, &manager);
+        write_allowed(&e, &manager, true);
+    }
+
+    /// Allow or remove wallets. Manager only.
+    pub fn set_allowed(e: Env, accounts: Vec<Address>, allowed: bool) {
+        require_manager(&e);
+        bump_instance(&e);
+        for account in accounts.iter() {
+            write_allowed(&e, &account, allowed);
+        }
+    }
+
+    /// Hand the allowlist to another wallet. Both sign, so it cannot be sent to
+    /// an address nobody controls.
+    pub fn set_manager(e: Env, new_manager: Address) {
+        let manager = require_manager(&e);
+        new_manager.require_auth();
+        bump_instance(&e);
+        e.storage().instance().set(&DataKey::Manager, &new_manager);
+        e.events().publish((symbol_short!("set_mgr"), manager), new_manager);
+    }
+
+    /// None when trades are open to anyone.
+    pub fn manager(e: Env) -> Option<Address> {
+        read_manager(&e)
+    }
+
+    /// Whether `account` may receive shares right now.
+    pub fn is_allowed(e: Env, account: Address) -> bool {
+        can_receive(&e, &account)
+    }
+
     /// Admin-only mint (called by the splitter during init / update_shares).
+    ///
+    /// On a permissioned token a first-time recipient is listed by the mint
+    /// itself: the pool admin named them in the cap table. A wallet that was
+    /// explicitly removed is refused until the manager lists it again.
     pub fn mint(e: Env, to: Address, amount: i128) {
         check_nonnegative_amount(amount);
         let admin = read_admin(&e);
         admin.require_auth();
         bump_instance(&e);
+        if read_manager(&e).is_some() && to != admin && read_allowed(&e, &to).is_none() {
+            write_allowed(&e, &to, true);
+        }
+        check_recipient(&e, &to);
         receive_balance(&e, &to, amount);
         write_total_supply(&e, read_total_supply(&e) + amount);
         e.events().publish((symbol_short!("mint"), admin, to), amount);
@@ -237,6 +367,7 @@ impl ParticipationToken {
         check_nonnegative_amount(amount);
         from.require_auth();
         bump_instance(&e);
+        check_recipient(&e, &to);
         spend_balance(&e, &from, amount);
         receive_balance(&e, &to, amount);
         e.events().publish((symbol_short!("transfer"), from, to), amount);
@@ -246,6 +377,7 @@ impl ParticipationToken {
         check_nonnegative_amount(amount);
         spender.require_auth();
         bump_instance(&e);
+        check_recipient(&e, &to);
         spend_allowance(&e, &from, &spender, amount);
         spend_balance(&e, &from, amount);
         receive_balance(&e, &to, amount);
