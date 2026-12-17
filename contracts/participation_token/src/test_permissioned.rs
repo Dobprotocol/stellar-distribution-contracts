@@ -5,11 +5,17 @@
 extern crate std;
 
 use soroban_sdk::{
-    testutils::{Address as _, MockAuth, MockAuthInvoke},
-    vec, Address, Env, IntoVal, String,
+    symbol_short,
+    testutils::{Address as _, Ledger, MockAuth, MockAuthInvoke},
+    token::{StellarAssetClient, TokenClient},
+    vec, Address, Env, IntoVal, String, Symbol,
 };
 
-use crate::{ParticipationToken, ParticipationTokenClient, PermissionError};
+use crate::{
+    permissions::{DAY, MAX_LOTS},
+    Backing, ParticipationToken, ParticipationTokenClient, PermissionError, Rules, MAX_LOCKUP,
+    NO_EXPIRY,
+};
 
 struct Setup<'a> {
     token: ParticipationTokenClient<'a>,
@@ -18,21 +24,48 @@ struct Setup<'a> {
     holder: Address,
 }
 
-fn setup(e: &Env) -> Setup<'_> {
+fn rules(lockup: u64, max_holders: u32) -> Rules {
+    Rules { regime: symbol_short!("us_regd"), lockup, max_holders }
+}
+
+fn create<'a>(
+    e: &Env,
+    pool: &Address,
+    manager: &Address,
+    rules: &Rules,
+    backing: &Option<Backing>,
+) -> ParticipationTokenClient<'a> {
+    let token = ParticipationTokenClient::new(e, &e.register(ParticipationToken, ()));
+    let name = String::from_str(e, "Pool Shares");
+    token.initialize_permissioned(pool, &0, &name, &name, manager, rules, backing);
+    token
+}
+
+fn setup_with(e: &Env, lockup: u64, max_holders: u32) -> Setup<'_> {
     e.mock_all_auths();
+    e.ledger().set_timestamp(1_000 * DAY);
     let pool = Address::generate(e);
     let manager = Address::generate(e);
     let holder = Address::generate(e);
-    let token = ParticipationTokenClient::new(e, &e.register(ParticipationToken, ()));
-    token.initialize_permissioned(
-        &pool,
-        &0,
-        &String::from_str(e, "Pool Shares"),
-        &String::from_str(e, "SHARE"),
-        &manager,
-    );
+    let token = create(e, &pool, &manager, &rules(lockup, max_holders), &None);
     token.mint(&holder, &1000);
     Setup { token, pool, manager, holder }
+}
+
+fn setup(e: &Env) -> Setup<'_> {
+    setup_with(e, 0, 0)
+}
+
+impl Setup<'_> {
+    fn approve(&self, account: &Address, until: u64) {
+        self.token.set_approval(&self.manager, &vec![&self.token.env, account.clone()], &until);
+    }
+
+    fn approved(&self) -> Address {
+        let account = Address::generate(&self.token.env);
+        self.approve(&account, NO_EXPIRY);
+        account
+    }
 }
 
 fn refused<T: std::fmt::Debug, E: std::fmt::Debug>(
@@ -41,6 +74,8 @@ fn refused<T: std::fmt::Debug, E: std::fmt::Debug>(
 ) {
     assert_eq!(r.unwrap_err().unwrap(), soroban_sdk::Error::from(want));
 }
+
+// ── Who may receive ─────────────────────────────────────────────────────────
 
 #[test]
 fn unlisted_wallet_cannot_receive() {
@@ -58,16 +93,33 @@ fn unlisted_wallet_cannot_receive() {
     );
     assert_eq!(s.token.balance(&s.holder), 1000);
 
-    s.token.set_allowed(&vec![&e, stranger.clone()], &true);
+    s.approve(&stranger, NO_EXPIRY);
     s.token.transfer(&s.holder, &stranger, &10);
     assert_eq!(s.token.balance(&stranger), 10);
+}
+
+#[test]
+fn approval_expires_but_the_holder_can_still_sell() {
+    let e = Env::default();
+    let s = setup(&e);
+    let a = Address::generate(&e);
+    let until = e.ledger().timestamp() + 10 * DAY;
+    s.approve(&a, until);
+    s.token.transfer(&s.holder, &a, &10);
+
+    e.ledger().set_timestamp(until);
+    assert!(s.token.is_allowed(&a));
+    e.ledger().set_timestamp(until + 1);
+    assert!(!s.token.is_allowed(&a));
+    refused(s.token.try_transfer(&s.holder, &a, &10), PermissionError::RecipientNotAllowed);
+    s.token.transfer(&a, &s.holder, &10);
 }
 
 #[test]
 fn removed_holder_can_exit_but_not_buy_or_be_minted() {
     let e = Env::default();
     let s = setup(&e);
-    s.token.set_allowed(&vec![&e, s.holder.clone()], &false);
+    s.approve(&s.holder, 0);
 
     refused(s.token.try_mint(&s.holder, &5), PermissionError::RecipientNotAllowed);
     s.token.transfer(&s.holder, &s.manager, &1000);
@@ -83,8 +135,37 @@ fn pool_is_always_allowed_for_escrow() {
 }
 
 #[test]
+fn only_the_manager_and_distributors_approve() {
+    let e = Env::default();
+    let s = setup(&e);
+    let (d1, d2, client) = (Address::generate(&e), Address::generate(&e), Address::generate(&e));
+    let accounts = vec![&e, client.clone()];
+
+    refused(s.token.try_set_approval(&d1, &accounts, &NO_EXPIRY), PermissionError::NotDistributor);
+    s.token.set_distributor(&d1, &true);
+    s.token.set_distributor(&d2, &true);
+    s.token.set_approval(&d1, &accounts, &NO_EXPIRY);
+    assert_eq!(s.token.approval(&client).unwrap().by, d1);
+
+    // Nobody but the issuer can touch what another distributor decided.
+    refused(s.token.try_set_approval(&d2, &accounts, &0), PermissionError::NotYourApproval);
+    s.approve(&client, 0);
+    refused(s.token.try_set_approval(&d1, &accounts, &NO_EXPIRY), PermissionError::NotYourApproval);
+
+    s.token.set_distributor(&d1, &false);
+    refused(
+        s.token.try_set_approval(&d1, &vec![&e, d1.clone()], &0),
+        PermissionError::NotDistributor,
+    );
+    refused(
+        s.token.try_set_distributor(&s.manager, &false),
+        PermissionError::ManagerIsDistributor,
+    );
+}
+
+#[test]
 #[should_panic(expected = "Auth")]
-fn a_stranger_cannot_list_itself() {
+fn naming_the_manager_as_operator_needs_its_signature() {
     let e = Env::default();
     let s = setup(&e);
     let stranger = Address::generate(&e);
@@ -94,12 +175,12 @@ fn a_stranger_cannot_list_itself() {
             address: &stranger,
             invoke: &MockAuthInvoke {
                 contract: &s.token.address,
-                fn_name: "set_allowed",
-                args: (accounts.clone(), true).into_val(&e),
+                fn_name: "set_approval",
+                args: (s.manager.clone(), accounts.clone(), NO_EXPIRY).into_val(&e),
                 sub_invokes: &[],
             },
         }])
-        .set_allowed(&accounts, &true);
+        .set_approval(&s.manager, &accounts, &NO_EXPIRY);
 }
 
 #[test]
@@ -109,8 +190,244 @@ fn manager_handover() {
     let next = Address::generate(&e);
     s.token.set_manager(&next);
     assert_eq!(s.token.manager(), Some(next.clone()));
-    s.token.set_allowed(&vec![&e, Address::generate(&e)], &true);
-    assert_eq!(e.auths()[0].0, next);
+    assert!(s.token.is_distributor(&next) && !s.token.is_distributor(&s.manager));
+    let accounts = vec![&e, Address::generate(&e)];
+    refused(
+        s.token.try_set_approval(&s.manager, &accounts, &NO_EXPIRY),
+        PermissionError::NotDistributor,
+    );
+    s.token.set_approval(&next, &accounts, &NO_EXPIRY);
+}
+
+// ── Lockup ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn what_the_issuer_sells_is_locked_and_resales_are_not() {
+    let e = Env::default();
+    let s = setup_with(&e, 365 * DAY, 0);
+    let (a, b) = (s.approved(), s.approved());
+    assert_eq!(s.token.locked_of(&s.holder), 1000);
+    refused(s.token.try_transfer(&s.holder, &a, &1), PermissionError::SharesLocked);
+    refused(s.token.try_transfer(&s.holder, &s.pool, &1), PermissionError::SharesLocked);
+    refused(s.token.try_burn(&s.holder, &1), PermissionError::SharesLocked);
+
+    e.ledger().set_timestamp((1_000 + 364) * DAY);
+    refused(s.token.try_transfer(&s.holder, &a, &1), PermissionError::SharesLocked);
+    e.ledger().set_timestamp((1_000 + 365) * DAY);
+    s.token.transfer(&s.holder, &a, &600);
+    assert_eq!(s.token.locked_of(&a), 0);
+    s.token.transfer(&a, &b, &600);
+}
+
+#[test]
+fn a_new_purchase_does_not_relock_the_old_shares() {
+    let e = Env::default();
+    let s = setup_with(&e, 10 * DAY, 0);
+    e.ledger().set_timestamp(1_005 * DAY);
+    s.token.mint(&s.holder, &50);
+    e.ledger().set_timestamp(1_010 * DAY);
+    assert_eq!(s.token.locked_of(&s.holder), 50);
+    let a = s.approved();
+    refused(s.token.try_transfer(&s.holder, &a, &1001), PermissionError::SharesLocked);
+    s.token.transfer(&s.holder, &a, &1000);
+}
+
+#[test]
+fn a_marketplace_purchase_is_locked_and_a_cancelled_listing_is_not() {
+    let e = Env::default();
+    let s = setup_with(&e, 10 * DAY, 0);
+    let buyer = s.approved();
+    e.ledger().set_timestamp(1_010 * DAY);
+
+    // Lists 400; 150 are sold and 250 come back.
+    s.token.transfer(&s.holder, &s.pool, &400);
+    s.token.transfer(&s.pool, &buyer, &150);
+    s.token.transfer(&s.pool, &s.holder, &250);
+    assert_eq!(s.token.locked_of(&buyer), 150);
+    assert_eq!(s.token.locked_of(&s.holder), 0);
+
+    // Listing more does not carry the credit of the previous listing.
+    s.token.transfer(&s.holder, &s.pool, &100);
+    s.token.transfer(&s.pool, &s.holder, &100);
+    s.token.mint(&s.pool, &500);
+    s.token.transfer(&s.pool, &s.holder, &500);
+    assert_eq!(s.token.locked_of(&s.holder), 500);
+}
+
+#[test]
+fn many_purchases_stay_in_a_bounded_number_of_lots() {
+    let e = Env::default();
+    let s = setup_with(&e, 365 * DAY, 0);
+    let a = s.approved();
+    let extra = 5;
+    for day in 0..(MAX_LOTS + extra) as u64 {
+        e.ledger().set_timestamp((1_000 + day) * DAY);
+        s.token.mint(&a, &1);
+    }
+    assert_eq!(s.token.locked_of(&a), (MAX_LOTS + extra) as i128);
+    // The oldest ones still unlock on time; the overflow waits for the newest.
+    e.ledger().set_timestamp((1_000 + 365 + MAX_LOTS as u64 - 2) * DAY);
+    assert_eq!(s.token.locked_of(&a), extra as i128 + 1);
+    e.ledger().set_timestamp((1_000 + 365 + (MAX_LOTS + extra) as u64) * DAY);
+    assert_eq!(s.token.locked_of(&a), 0);
+}
+
+#[test]
+fn the_pool_admin_can_take_locked_shares_back() {
+    let e = Env::default();
+    let s = setup_with(&e, 10 * DAY, 0);
+    s.token.clawback(&s.holder, &400);
+    assert_eq!(s.token.locked_of(&s.holder), 600);
+    assert_eq!(s.token.holder_count(), 1);
+    s.token.clawback(&s.holder, &600);
+    assert_eq!(s.token.holder_count(), 0);
+}
+
+// ── Limit of investors ──────────────────────────────────────────────────────
+
+#[test]
+fn the_limit_of_investors_holds_on_every_path() {
+    let e = Env::default();
+    let s = setup_with(&e, 0, 2);
+    let (a, b) = (s.approved(), s.approved());
+    // The manager and the pool hold without taking a place.
+    s.token.mint(&s.manager, &100);
+    s.token.transfer(&s.holder, &s.pool, &100);
+    s.token.transfer(&s.holder, &a, &100);
+    assert_eq!(s.token.holder_count(), 2);
+
+    refused(s.token.try_transfer(&s.holder, &b, &1), PermissionError::TooManyHolders);
+    refused(s.token.try_mint(&b, &1), PermissionError::TooManyHolders);
+    refused(s.token.try_transfer(&s.pool, &b, &1), PermissionError::TooManyHolders);
+    s.token.transfer(&s.holder, &b, &0);
+
+    // Selling everything hands the place over.
+    s.token.transfer(&a, &b, &100);
+    assert_eq!(s.token.holder_count(), 2);
+    s.token.transfer(&b, &b, &100);
+    assert_eq!(s.token.holder_count(), 2);
+
+    // A distributor stops counting, and counts again when it stops being one.
+    s.token.set_distributor(&b, &true);
+    assert_eq!(s.token.holder_count(), 1);
+    s.token.set_distributor(&b, &false);
+    s.token.set_distributor(&b, &false);
+    assert_eq!(s.token.holder_count(), 2);
+}
+
+// ── Wrapping a token that already exists ────────────────────────────────────
+
+struct Wrapped<'a> {
+    s: Setup<'a>,
+    asset: TokenClient<'a>,
+    asset_admin: StellarAssetClient<'a>,
+}
+
+/// 1000 shares of 5 units each: 700 for the manager, 300 for a holder.
+fn wrapped(e: &Env) -> Wrapped<'_> {
+    e.mock_all_auths();
+    let (pool, manager, holder) =
+        (Address::generate(e), Address::generate(e), Address::generate(e));
+    let id = e.register_stellar_asset_contract_v2(Address::generate(e)).address();
+    let (asset, asset_admin) = (TokenClient::new(e, &id), StellarAssetClient::new(e, &id));
+    asset_admin.mint(&manager, &10_000);
+    let backing = Some(Backing { underlying: id, lot_size: 5 });
+    let token = create(e, &pool, &manager, &rules(0, 0), &backing);
+
+    asset.transfer(&manager, &token.address, &4_999);
+    token.mint(&manager, &700);
+    refused(token.try_mint(&holder, &300), PermissionError::NotBacked);
+    asset.transfer(&manager, &token.address, &1);
+    token.mint(&holder, &300);
+    Wrapped { s: Setup { token, pool, manager, holder }, asset, asset_admin }
+}
+
+#[test]
+fn redeeming_returns_the_original_token() {
+    let e = Env::default();
+    let w = wrapped(&e);
+    let t = &w.s.token;
+    refused(t.try_unwrap(&w.s.holder, &1), PermissionError::RedemptionsClosed);
+    t.unwrap(&w.s.manager, &200);
+    assert_eq!(w.asset.balance(&w.s.manager), 6_000);
+
+    t.set_redemptions_open(&true);
+    t.unwrap(&w.s.holder, &300);
+    assert_eq!(w.asset.balance(&w.s.holder), 1_500);
+    assert_eq!(t.total_supply(), 500);
+    assert_eq!(w.asset.balance(&t.address), 2_500);
+    // Burning would lose the original token for good.
+    refused(t.try_burn(&w.s.manager, &1), PermissionError::UseUnwrap);
+    assert!(t.try_unwrap(&w.s.manager, &501).is_err());
+}
+
+#[test]
+fn shares_are_wrapped_again_only_up_to_the_pool_total() {
+    let e = Env::default();
+    let w = wrapped(&e);
+    let t = &w.s.token;
+    refused(t.try_wrap(&w.s.holder, &1), PermissionError::AbovePoolTotal);
+    t.unwrap(&w.s.manager, &200);
+    refused(t.try_wrap(&w.s.holder, &201), PermissionError::AbovePoolTotal);
+    refused(t.try_wrap(&Address::generate(&e), &200), PermissionError::RecipientNotAllowed);
+    t.wrap(&w.s.holder, &200);
+    assert_eq!(t.balance(&w.s.holder), 500);
+    assert_eq!(t.total_supply(), 1_000);
+    assert_eq!(w.asset.balance(&t.address), 5_000);
+}
+
+#[test]
+fn locked_shares_cannot_be_redeemed() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let (pool, manager, holder) =
+        (Address::generate(&e), Address::generate(&e), Address::generate(&e));
+    let id = e.register_stellar_asset_contract_v2(Address::generate(&e)).address();
+    let backing = Some(Backing { underlying: id.clone(), lot_size: 1 });
+    let token = create(&e, &pool, &manager, &rules(DAY, 0), &backing);
+    StellarAssetClient::new(&e, &id).mint(&token.address, &10);
+    token.mint(&holder, &10);
+    token.set_redemptions_open(&true);
+    refused(token.try_unwrap(&holder, &1), PermissionError::SharesLocked);
+    e.ledger().set_timestamp(3 * DAY);
+    token.unwrap(&holder, &10);
+}
+
+#[test]
+fn sweep_never_touches_the_backing() {
+    let e = Env::default();
+    let w = wrapped(&e);
+    let t = &w.s.token;
+    refused(t.try_sweep(&w.asset.address), PermissionError::NothingToSweep);
+    w.asset_admin.mint(&t.address, &40);
+    assert_eq!(t.sweep(&w.asset.address), 40);
+    assert_eq!(w.asset.balance(&t.address), 5_000);
+
+    let other = e.register_stellar_asset_contract_v2(Address::generate(&e)).address();
+    StellarAssetClient::new(&e, &other).mint(&t.address, &7);
+    assert_eq!(t.sweep(&other), 7);
+    let _ = &w.s.pool;
+}
+
+// ── Creation ────────────────────────────────────────────────────────────────
+
+#[test]
+fn invalid_rules_are_refused() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let a = Address::generate(&e);
+    let n = String::from_str(&e, "Pool Shares");
+    let backing = Some(Backing { underlying: a.clone(), lot_size: 0 });
+    for (r, b) in [(rules(MAX_LOCKUP + 1, 0), None), (rules(0, 0), backing)] {
+        let token = ParticipationTokenClient::new(&e, &e.register(ParticipationToken, ()));
+        refused(
+            token.try_initialize_permissioned(&a, &0, &n, &n, &a, &r, &b),
+            PermissionError::InvalidRules,
+        );
+    }
+    let regime = Symbol::new(&e, "us_reg_d_506c_accredited");
+    let r = Rules { regime: regime.clone(), lockup: MAX_LOCKUP, max_holders: 1 };
+    assert_eq!(create(&e, &a, &a, &r, &None).rules().unwrap().regime, regime);
 }
 
 #[test]
@@ -123,10 +440,18 @@ fn open_token_stays_open_forever() {
     token.initialize(&pool, &0, &n, &n);
     token.mint(&a, &10);
     token.transfer(&a, &b, &10);
+    token.burn(&b, &1);
 
     assert_eq!(token.manager(), None);
+    assert_eq!(token.rules(), None);
     assert!(token.is_allowed(&a));
-    refused(token.try_set_allowed(&vec![&e, a.clone()], &false), PermissionError::NotPermissioned);
+    refused(
+        token.try_set_approval(&a, &vec![&e, a.clone()], &0),
+        PermissionError::NotPermissioned,
+    );
     refused(token.try_set_manager(&a), PermissionError::NotPermissioned);
-    assert!(token.try_initialize_permissioned(&pool, &0, &n, &n, &a).is_err());
+    refused(token.try_sweep(&a), PermissionError::NotPermissioned);
+    assert!(token
+        .try_initialize_permissioned(&pool, &0, &n, &n, &a, &rules(0, 0), &None)
+        .is_err());
 }

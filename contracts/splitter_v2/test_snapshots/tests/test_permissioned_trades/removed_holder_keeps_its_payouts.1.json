@@ -142,8 +142,11 @@
           "function": {
             "contract_fn": {
               "contract_address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAK3IM",
-              "function_name": "set_allowed",
+              "function_name": "set_approval",
               "args": [
+                {
+                  "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4"
+                },
                 {
                   "vec": [
                     {
@@ -152,7 +155,7 @@
                   ]
                 },
                 {
-                  "bool": false
+                  "u64": "0"
                 }
               ]
             }
@@ -207,7 +210,7 @@
   "ledger": {
     "protocol_version": 23,
     "sequence_number": 0,
-    "timestamp": 0,
+    "timestamp": 86400000,
     "network_id": "0000000000000000000000000000000000000000000000000000000000000000",
     "base_reserve": 0,
     "min_persistent_entry_ttl": 4096,
@@ -407,7 +410,7 @@
                         "symbol": "claimed_at"
                       },
                       "val": {
-                        "u64": "0"
+                        "u64": "86400000"
                       }
                     },
                     {
@@ -477,7 +480,7 @@
                         "symbol": "claimable_from"
                       },
                       "val": {
-                        "u64": "0"
+                        "u64": "86400000"
                       }
                     },
                     {
@@ -485,7 +488,7 @@
                         "symbol": "created_at"
                       },
                       "val": {
-                        "u64": "0"
+                        "u64": "86400000"
                       }
                     },
                     {
@@ -493,7 +496,7 @@
                         "symbol": "expires_at"
                       },
                       "val": {
-                        "u64": "31536000"
+                        "u64": "117936000"
                       }
                     },
                     {
@@ -742,7 +745,7 @@
                                 "symbol": "last_distribution_time"
                               },
                               "val": {
-                                "u64": "0"
+                                "u64": "86400000"
                               }
                             },
                             {
@@ -892,7 +895,7 @@
             "key": {
               "vec": [
                 {
-                  "symbol": "Allowed"
+                  "symbol": "Approval"
                 },
                 {
                   "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4"
@@ -912,7 +915,7 @@
                 "key": {
                   "vec": [
                     {
-                      "symbol": "Allowed"
+                      "symbol": "Approval"
                     },
                     {
                       "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4"
@@ -921,7 +924,24 @@
                 },
                 "durability": "persistent",
                 "val": {
-                  "bool": true
+                  "map": [
+                    {
+                      "key": {
+                        "symbol": "by"
+                      },
+                      "val": {
+                        "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4"
+                      }
+                    },
+                    {
+                      "key": {
+                        "symbol": "until"
+                      },
+                      "val": {
+                        "u64": "18446744073709551615"
+                      }
+                    }
+                  ]
                 }
               }
             },
@@ -937,7 +957,7 @@
             "key": {
               "vec": [
                 {
-                  "symbol": "Allowed"
+                  "symbol": "Approval"
                 },
                 {
                   "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M"
@@ -957,7 +977,7 @@
                 "key": {
                   "vec": [
                     {
-                      "symbol": "Allowed"
+                      "symbol": "Approval"
                     },
                     {
                       "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M"
@@ -966,7 +986,24 @@
                 },
                 "durability": "persistent",
                 "val": {
-                  "bool": false
+                  "map": [
+                    {
+                      "key": {
+                        "symbol": "by"
+                      },
+                      "val": {
+                        "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4"
+                      }
+                    },
+                    {
+                      "key": {
+                        "symbol": "until"
+                      },
+                      "val": {
+                        "u64": "0"
+                      }
+                    }
+                  ]
                 }
               }
             },
@@ -1069,6 +1106,51 @@
         {
           "contract_data": {
             "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAK3IM",
+            "key": {
+              "vec": [
+                {
+                  "symbol": "Distributor"
+                },
+                {
+                  "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4"
+                }
+              ]
+            },
+            "durability": "persistent"
+          }
+        },
+        [
+          {
+            "last_modified_ledger_seq": 0,
+            "data": {
+              "contract_data": {
+                "ext": "v0",
+                "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAK3IM",
+                "key": {
+                  "vec": [
+                    {
+                      "symbol": "Distributor"
+                    },
+                    {
+                      "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4"
+                    }
+                  ]
+                },
+                "durability": "persistent",
+                "val": {
+                  "bool": true
+                }
+              }
+            },
+            "ext": "v0"
+          },
+          2073600
+        ]
+      ],
+      [
+        {
+          "contract_data": {
+            "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAK3IM",
             "key": "ledger_key_contract_instance",
             "durability": "persistent"
           }
@@ -1098,6 +1180,18 @@
                         },
                         "val": {
                           "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+                        }
+                      },
+                      {
+                        "key": {
+                          "vec": [
+                            {
+                              "symbol": "HolderCount"
+                            }
+                          ]
+                        },
+                        "val": {
+                          "u32": 1
                         }
                       },
                       {
@@ -1144,6 +1238,55 @@
                               },
                               "val": {
                                 "string": "Pool Shares"
+                              }
+                            }
+                          ]
+                        }
+                      },
+                      {
+                        "key": {
+                          "vec": [
+                            {
+                              "symbol": "PoolSupply"
+                            }
+                          ]
+                        },
+                        "val": {
+                          "i128": "10000"
+                        }
+                      },
+                      {
+                        "key": {
+                          "vec": [
+                            {
+                              "symbol": "Rules"
+                            }
+                          ]
+                        },
+                        "val": {
+                          "map": [
+                            {
+                              "key": {
+                                "symbol": "lockup"
+                              },
+                              "val": {
+                                "u64": "0"
+                              }
+                            },
+                            {
+                              "key": {
+                                "symbol": "max_holders"
+                              },
+                              "val": {
+                                "u32": 0
+                              }
+                            },
+                            {
+                              "key": {
+                                "symbol": "regime"
+                              },
+                              "val": {
+                                "symbol": "us_regd"
                               }
                             }
                           ]
