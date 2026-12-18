@@ -29,13 +29,17 @@ pub fn create_participation_token<'a>(
     e: &Env,
     admin: &Address,
 ) -> (TokenClient<'a>, TokenAdminClient<'a>, Address) {
-    let contract_id = e.register(participation_token::ParticipationToken, ());
-    let client = participation_token::ParticipationTokenClient::new(e, &contract_id);
-    client.initialize(
-        admin,
-        &0,
-        &soroban_sdk::String::from_str(e, "Pool Shares"),
-        &soroban_sdk::String::from_str(e, "SHARE"),
+    let contract_id = e.register(
+        participation_token::ParticipationToken,
+        (
+            admin.clone(),
+            0u32,
+            soroban_sdk::String::from_str(e, "Pool Shares"),
+            soroban_sdk::String::from_str(e, "SHARE"),
+            None::<Address>,
+            None::<participation_token::Rules>,
+            None::<participation_token::Backing>,
+        ),
     );
     (
         TokenClient::new(e, &contract_id),

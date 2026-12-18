@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [participation-token 0.5.0] - 2026-12-17 (pt-v0.5.0, sin desplegar)
+AUDIT 2026-12 de las pools con permisos (`sessions-claude-cli/2026-12-17_auditoria-permissioned-pools.md` en Dober-MVP).
+
+### Changed (rompe la interfaz)
+- **B-7**: `initialize` e `initialize_permissioned` desaparecen. Todo va en
+  `__constructor(admin, decimal, name, symbol, manager: Option<Address>, rules: Option<Rules>, backing: Option<Backing>)`,
+  atómico con el deploy. Token abierto = los tres en None; reglas sin manager o respaldo sin reglas → `InvalidRules` (#105).
+- **M-2 (a)**: `holder_count` y `max_holders` cuentan a toda wallet con saldo salvo la pool, manager y distribuidores incluidos.
+  Una pool con tope tiene que contar al creador.
+
+### Fixed
+- **M-2 (b)**: nombrar distribuidor ya no libera los lotes bloqueados que la wallet tenía; un distribuidor no recibe lotes nuevos.
+- **M-2 (c)**: quitar un distribuidor nunca deja más titulares que `max_holders` (`TooManyHolders`).
+- **B-3**: una aprobación vale sólo si quien la dio sigue siendo distribuidor o fue manager (`FormerManager`). Deshabilitar un distribuidor anula las suyas.
+- **B-5**: `holder_count` con aritmética comprobada → `HolderCountOutOfSync` (#115) en vez de pánico.
+- **B-6**: `set_approval` rechaza `until` pasado (≠ 0) → `ApprovalInThePast` (#116) y más de `MAX_APPROVALS` (50) wallets → `TooManyAccounts` (#117).
+
+
 ## [2.0.0] - 2026-01-17
 ### Added
 - **Splitter V2 Contract**: New tokenized shares architecture

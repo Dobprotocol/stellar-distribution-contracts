@@ -9,6 +9,10 @@
 # Requiere las identidades ptperm-admin / ptperm-a / ptperm-b financiadas por
 # friendbot. El vencimiento del bloqueo no se prueba aca (el minimo es un dia):
 # esta cubierto en cargo con ledger.timestamp.
+#
+# Desde pt-v0.5.0 (AUDIT 2026-12 B-7) el token no tiene initialize: todo va en el
+# constructor, en la misma transaccion del deploy (`deploy_token`). Sin --manager
+# ni --rules el token queda abierto.
 set -u
 NET=testnet
 SPLITTER_HASH=d44440248f702aab7dfcd9751437b2f058653d49aa8a9154dde438125953d8a6
@@ -40,19 +44,23 @@ refused() {
     else bad "$l: esperaba #$code — $(printf '%s' "$OUT" | tail -3 | cut -c1-300 | tr '\n' ' ')"; fi
 }
 deploy() { stellar contract deploy --no-cache --fee 10000000 --wasm-hash "$1" --source $M --network $NET 2>/dev/null | tail -1; }
+# deploy_token <hash> <constructor args...>
+deploy_token() { local h=$1; shift; stellar contract deploy --no-cache --fee 10000000 --wasm-hash "$h" --source $M --network $NET -- "$@" 2>/dev/null | tail -1; }
 bal() { run "$1" $M balance --id "$2"; }
 
 HASH=$(sha256sum $WASM | cut -d' ' -f1)
 stellar contract upload --no-cache --fee 10000000 --wasm $WASM --source $M --network $NET >/dev/null 2>&1
 echo "token: $HASH"
 
-echo "[1] token de pago y pool con permisos: bloqueo de 1 dia, maximo 2 inversionistas"
-USD=$(deploy "$HASH")
-must "USD de prueba" "$USD" $M initialize --admin "$MA" --decimal 0 --name TUSD --symbol TUSD
+echo "[1] token de pago y pool con permisos: bloqueo de 1 dia, maximo 4 titulares"
+USD=$(deploy_token "$HASH" --admin "$MA" --decimal 0 --name TUSD --symbol TUSD)
+check "USD de prueba desplegado" "${USD:0:1}" C
 for w in "$MA" "$AA" "$BA"; do must "fondear ${w:0:5}" "$USD" $M mint --to "$w" --amount 1000000; done
-POOL=$(deploy $SPLITTER_HASH); TOK=$(deploy "$HASH")
-must "token con reglas" "$TOK" $M initialize_permissioned --admin "$POOL" --decimal 0 --name Pool --symbol POOL \
-    --manager "$MA" --rules '{"regime":"us_reg_d_506c","lockup":86400,"max_holders":2}'
+# Cuentan todos los que tienen shares salvo la pool: emisor, A, B y su cliente.
+POOL=$(deploy $SPLITTER_HASH)
+TOK=$(deploy_token "$HASH" --admin "$POOL" --decimal 0 --name Pool --symbol POOL \
+    --manager "$MA" --rules '{"regime":"us_reg_d_506c","lockup":86400,"max_holders":4}')
+check "token con reglas desplegado" "${TOK:0:1}" C
 must "init de la pool" "$POOL" $M init --admin "$MA" --mutable true --participation_token "$TOK" \
     --shares "[{\"shareholder\":\"$MA\",\"share\":\"10000\"}]"
 echo "  pool $POOL  token $TOK"
@@ -76,10 +84,13 @@ must "B aprueba a su cliente" "$TOK" $B set_approval --operator "$BA" --accounts
 refused "B no toca aprobaciones ajenas" 104 "$TOK" $B set_approval --operator "$BA" --accounts "[\"$AA\"]" --until $FOREVER
 must "B recibe 500 para vender" "$TOK" $M transfer --from "$MA" --to "$BA" --amount 500
 must "B vende 200 a su cliente" "$TOK" $B transfer --from "$BA" --to "$C" --amount 200
-run "$TOK" $M holder_count; check "inversionistas (el distribuidor no cuenta)" "$RES" 2
+run "$TOK" $M holder_count; check "titulares (el distribuidor tambien cuenta)" "$RES" 4
 D=$(stellar keys address sh1)
 must "aprobar a un tercero" "$TOK" $M set_approval --operator "$MA" --accounts "[\"$D\"]" --until $FOREVER
-refused "no cabe un tercer inversionista" 107 "$TOK" $M transfer --from "$MA" --to "$D" --amount 1
+refused "no cabe un quinto titular" 107 "$TOK" $M transfer --from "$MA" --to "$D" --amount 1
+must "B deja de ser distribuidor" "$TOK" $M set_distributor --account "$BA" --enabled false
+refused "su cliente ya no puede recibir" 101 "$TOK" $M transfer --from "$MA" --to "$C" --amount 1
+refused "aprobacion con fecha pasada" 116 "$TOK" $M set_approval --operator "$MA" --accounts "[\"$D\"]" --until 1
 
 echo "[4] los pagos siguen igual, tambien para quien ya no esta aprobado"
 must "depositar 100000" "$USD" $M transfer --from "$MA" --to "$POOL" --amount 100000
@@ -89,12 +100,13 @@ must "A cobra" "$POOL" $A claim --shareholder "$AA" --round_id 0
 bal "$USD" "$AA"; check "A cobro 10% menos comision" "$((RES - BEFORE))" 9950
 
 echo "[5] pool sobre un token que ya existe (1 share = 5 unidades)"
-ASSET=$(deploy "$HASH")
-must "activo existente" "$ASSET" $M initialize --admin "$MA" --decimal 0 --name Asset --symbol AST
+ASSET=$(deploy_token "$HASH" --admin "$MA" --decimal 0 --name Asset --symbol AST)
+check "activo existente desplegado" "${ASSET:0:1}" C
 must "el emisor tiene 60000" "$ASSET" $M mint --to "$MA" --amount 60000
-WPOOL=$(deploy $SPLITTER_HASH); WTOK=$(deploy "$HASH")
-must "wrapper con reglas" "$WTOK" $M initialize_permissioned --admin "$WPOOL" --decimal 0 --name WPool --symbol WPOOL \
-    --manager "$MA" --rules '{"regime":"us_reg_s","lockup":0,"max_holders":0}' --backing "{\"underlying\":\"$ASSET\",\"lot_size\":\"5\"}"
+WPOOL=$(deploy $SPLITTER_HASH)
+WTOK=$(deploy_token "$HASH" --admin "$WPOOL" --decimal 0 --name WPool --symbol WPOOL \
+    --manager "$MA" --rules '{"regime":"us_reg_s","lockup":0,"max_holders":0}' --backing "{\"underlying\":\"$ASSET\",\"lot_size\":\"5\"}")
+check "wrapper con reglas desplegado" "${WTOK:0:1}" C
 SH="[{\"shareholder\":\"$MA\",\"share\":\"8000\"},{\"shareholder\":\"$AA\",\"share\":\"2000\"}]"
 refused "init sin respaldo" 110 "$WPOOL" $M init --admin "$MA" --mutable true --participation_token "$WTOK" --shares "$SH"
 must "depositar 50000" "$ASSET" $M transfer --from "$MA" --to "$WTOK" --amount 50000

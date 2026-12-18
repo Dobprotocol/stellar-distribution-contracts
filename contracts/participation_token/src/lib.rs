@@ -8,16 +8,22 @@
 //! shareholder would need a trustline first). This contract is a pure Soroban
 //! token — admin (the splitter) mints freely, no trustlines — implementing the
 //! SEP-41 interface plus the `mint` / `set_admin` admin functions the splitter
-//! calls. Deploy one instance per pool, initialized with `admin = splitter`.
+//! calls. Deploy one instance per pool with `admin = splitter`.
+//!
+//! ## Creation is the deploy (AUDIT 2026-12 B-7)
+//!
+//! Everything is set by `__constructor`, inside the same transaction that
+//! deploys the instance, so there is no window in which a third party can
+//! initialize it first. There is no `initialize` any more.
 //!
 //! ## Permissioned trades (optional, chosen once at creation)
 //!
-//! `initialize_permissioned` adds a `manager` (the pool creator) and the rules of
+//! Passing a `manager` and `rules` adds a manager (the pool creator) and the rules of
 //! the regime the issuer declared: who may RECEIVE shares, how long an investor
 //! waits to resell and how many may hold. The rules sit in the token, not in the
 //! marketplace, so they cover `buy_shares`, `transfer_shares` and a plain
 //! wallet-to-wallet `transfer` alike, and the splitter needs no change. A token
-//! created with `initialize` has no manager and behaves exactly as before;
+//! created without them has no manager and behaves exactly as before;
 //! neither kind can be turned into the other, so a holder always knows which
 //! rules they bought under. See `permissions`.
 //!
@@ -42,8 +48,8 @@ use soroban_sdk::{
 };
 
 mod permissions;
-pub use permissions::{Approval, PermissionError, Rules, MAX_LOCKUP, NO_EXPIRY};
 use permissions::*;
+pub use permissions::{Approval, PermissionError, Rules, MAX_APPROVALS, MAX_LOCKUP, NO_EXPIRY};
 
 mod test_audit_2026_08;
 mod test_permissioned;
@@ -97,6 +103,8 @@ pub enum DataKey {
     RedemptionsOpen,
     /// What the pool minted: the fixed total it divides payouts by.
     PoolSupply,
+    /// Was the manager once: its approvals stay valid (see `can_receive`).
+    FormerManager(Address),
 }
 
 /// What one share stands for when the pool wraps a token that already exists.
@@ -131,23 +139,17 @@ fn write_total_supply(e: &Env, amount: i128) {
 }
 
 fn bump_instance(e: &Env) {
-    e.storage()
-        .instance()
-        .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    e.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
 }
 
 pub(crate) fn bump_persistent(e: &Env, key: &DataKey) {
-    e.storage()
-        .persistent()
-        .extend_ttl(key, BALANCE_LIFETIME_THRESHOLD, BALANCE_BUMP_AMOUNT);
+    e.storage().persistent().extend_ttl(key, BALANCE_LIFETIME_THRESHOLD, BALANCE_BUMP_AMOUNT);
 }
 
 fn read_balance(e: &Env, addr: &Address) -> i128 {
     let key = DataKey::Balance(addr.clone());
     if let Some(b) = e.storage().persistent().get::<DataKey, i128>(&key) {
-        e.storage()
-            .persistent()
-            .extend_ttl(&key, BALANCE_LIFETIME_THRESHOLD, BALANCE_BUMP_AMOUNT);
+        e.storage().persistent().extend_ttl(&key, BALANCE_LIFETIME_THRESHOLD, BALANCE_BUMP_AMOUNT);
         b
     } else {
         0
@@ -157,9 +159,7 @@ fn read_balance(e: &Env, addr: &Address) -> i128 {
 fn write_balance(e: &Env, addr: &Address, amount: i128) {
     let key = DataKey::Balance(addr.clone());
     e.storage().persistent().set(&key, &amount);
-    e.storage()
-        .persistent()
-        .extend_ttl(&key, BALANCE_LIFETIME_THRESHOLD, BALANCE_BUMP_AMOUNT);
+    e.storage().persistent().extend_ttl(&key, BALANCE_LIFETIME_THRESHOLD, BALANCE_BUMP_AMOUNT);
 }
 
 fn read_allowance(e: &Env, from: &Address, spender: &Address) -> AllowanceValue {
@@ -175,7 +175,13 @@ fn read_allowance(e: &Env, from: &Address, spender: &Address) -> AllowanceValue 
     }
 }
 
-fn write_allowance(e: &Env, from: &Address, spender: &Address, amount: i128, expiration_ledger: u32) {
+fn write_allowance(
+    e: &Env,
+    from: &Address,
+    spender: &Address,
+    amount: i128,
+    expiration_ledger: u32,
+) {
     let key = DataKey::Allowance(AllowanceDataKey { from: from.clone(), spender: spender.clone() });
     if amount > 0 && expiration_ledger < e.ledger().sequence() {
         panic!("expiration_ledger is in the past");
@@ -259,47 +265,46 @@ pub struct ParticipationToken;
 
 #[contractimpl]
 impl ParticipationToken {
-    /// Initialize the token. `admin` is the splitter contract so it can mint.
-    pub fn initialize(e: Env, admin: Address, decimal: u32, name: String, symbol: String) {
-        if e.storage().instance().has(&DataKey::Admin) {
-            panic!("already initialized");
-        }
-        e.storage().instance().set(&DataKey::Admin, &admin);
-        e.storage()
-            .instance()
-            .set(&DataKey::Metadata, &TokenMetadata { decimal, name, symbol });
-        bump_instance(&e);
-    }
-
-    /// Same as `initialize`, for a pool with permissioned trades. `manager` (the
-    /// pool creator) manages the list and starts on it. With `backing` the shares
-    /// wrap a token that already exists.
-    pub fn initialize_permissioned(
+    /// Runs once, inside the deploy. `admin` is the splitter so it can mint.
+    ///
+    /// For a pool with permissioned trades pass `manager` (the pool creator, who
+    /// manages the list and starts on it) and `rules`; with `backing` the shares
+    /// wrap a token that already exists. An open token passes the three as None.
+    pub fn __constructor(
         e: Env,
         admin: Address,
         decimal: u32,
         name: String,
         symbol: String,
-        manager: Address,
-        rules: Rules,
+        manager: Option<Address>,
+        rules: Option<Rules>,
         backing: Option<Backing>,
     ) {
-        Self::initialize(e.clone(), admin, decimal, name, symbol);
-        if rules.lockup > MAX_LOCKUP || backing.as_ref().is_some_and(|b| b.lot_size <= 0) {
-            panic_with_error!(&e, PermissionError::InvalidRules);
-        }
         let store = e.storage().instance();
-        store.set(&DataKey::Manager, &manager);
-        store.set(&DataKey::Rules, &rules);
-        if let Some(backing) = backing {
-            store.set(&DataKey::Backing, &backing);
+        store.set(&DataKey::Admin, &admin);
+        store.set(&DataKey::Metadata, &TokenMetadata { decimal, name, symbol });
+        match (manager, rules) {
+            (None, None) if backing.is_none() => {}
+            (Some(manager), Some(rules)) => {
+                if rules.lockup > MAX_LOCKUP || backing.as_ref().is_some_and(|b| b.lot_size <= 0) {
+                    panic_with_error!(&e, PermissionError::InvalidRules);
+                }
+                store.set(&DataKey::Manager, &manager);
+                store.set(&DataKey::Rules, &rules);
+                if let Some(backing) = backing {
+                    store.set(&DataKey::Backing, &backing);
+                }
+                write_distributor(&e, &manager, true, &manager);
+            }
+            // Rules without a manager, or a backing without rules.
+            _ => panic_with_error!(&e, PermissionError::InvalidRules),
         }
-        write_distributor(&e, &manager, true, &manager);
+        bump_instance(&e);
     }
 
     /// Approve wallets until a moment (NO_EXPIRY = forever) or remove them (0).
     /// `operator` is the manager or a distributor; a distributor must not undo
-    /// what the issuer or another one decided.
+    /// what the issuer or another one decided. At most MAX_APPROVALS wallets.
     pub fn set_approval(e: Env, operator: Address, accounts: Vec<Address>, until: u64) {
         let Some(manager) = read_manager(&e) else {
             panic_with_error!(&e, PermissionError::NotPermissioned)
@@ -309,9 +314,15 @@ impl ParticipationToken {
         if !is_distributor(&e, &operator) {
             panic_with_error!(&e, PermissionError::NotDistributor);
         }
+        // AUDIT 2026-12 B-6.
+        if accounts.len() > MAX_APPROVALS {
+            panic_with_error!(&e, PermissionError::TooManyAccounts);
+        }
+        if until != 0 && until < e.ledger().timestamp() {
+            panic_with_error!(&e, PermissionError::ApprovalInThePast);
+        }
         for account in accounts.iter() {
-            if operator != manager
-                && read_approval(&e, &account).is_some_and(|a| a.by != operator)
+            if operator != manager && read_approval(&e, &account).is_some_and(|a| a.by != operator)
             {
                 panic_with_error!(&e, PermissionError::NotYourApproval);
             }
@@ -319,7 +330,8 @@ impl ParticipationToken {
         }
     }
 
-    /// Name who sells for the issuer. Manager only.
+    /// Name who sells for the issuer. Manager only. Removing one voids the
+    /// approvals it gave (they are not deleted: `approval` still shows them).
     pub fn set_distributor(e: Env, account: Address, enabled: bool) {
         let manager = require_manager(&e);
         bump_instance(&e);
@@ -339,6 +351,7 @@ impl ParticipationToken {
         new_manager.require_auth();
         bump_instance(&e);
         e.storage().instance().set(&DataKey::Manager, &new_manager);
+        write_former_manager(&e, &manager);
         write_distributor(&e, &manager, false, &new_manager);
         write_distributor(&e, &new_manager, true, &new_manager);
         e.events().publish((symbol_short!("set_mgr"), manager), new_manager);
@@ -353,12 +366,14 @@ impl ParticipationToken {
         read_rules(&e)
     }
 
-    /// Investors holding right now; distributors and the pool do not count.
+    /// Wallets holding right now, distributors and the manager included; only
+    /// the pool (escrow) does not count.
     pub fn holder_count(e: Env) -> u32 {
         read_holder_count(&e)
     }
 
-    /// Whether `account` may receive shares right now.
+    /// Whether `account` may receive shares right now: approved, not expired and
+    /// approved by the manager, a former manager or a distributor still enabled.
     pub fn is_allowed(e: Env, account: Address) -> bool {
         can_receive(&e, &account)
     }

@@ -13,8 +13,8 @@ use soroban_sdk::{
 
 use crate::{
     permissions::{DAY, MAX_LOTS},
-    Backing, ParticipationToken, ParticipationTokenClient, PermissionError, Rules, MAX_LOCKUP,
-    NO_EXPIRY,
+    Backing, DataKey, ParticipationToken, ParticipationTokenClient, PermissionError, Rules,
+    MAX_APPROVALS, MAX_LOCKUP, NO_EXPIRY,
 };
 
 struct Setup<'a> {
@@ -35,10 +35,24 @@ fn create<'a>(
     rules: &Rules,
     backing: &Option<Backing>,
 ) -> ParticipationTokenClient<'a> {
-    let token = ParticipationTokenClient::new(e, &e.register(ParticipationToken, ()));
     let name = String::from_str(e, "Pool Shares");
-    token.initialize_permissioned(pool, &0, &name, &name, manager, rules, backing);
-    token
+    let args = (
+        pool.clone(),
+        0u32,
+        name.clone(),
+        name,
+        Some(manager.clone()),
+        Some(rules.clone()),
+        backing.clone(),
+    );
+    ParticipationTokenClient::new(e, &e.register(ParticipationToken, args))
+}
+
+fn create_open<'a>(e: &Env, pool: &Address) -> ParticipationTokenClient<'a> {
+    let name = String::from_str(e, "Pool Shares");
+    let args =
+        (pool.clone(), 0u32, name.clone(), name, None::<Address>, None::<Rules>, None::<Backing>);
+    ParticipationTokenClient::new(e, &e.register(ParticipationToken, args))
 }
 
 fn setup_with(e: &Env, lockup: u64, max_holders: u32) -> Setup<'_> {
@@ -157,10 +171,7 @@ fn only_the_manager_and_distributors_approve() {
         s.token.try_set_approval(&d1, &vec![&e, d1.clone()], &0),
         PermissionError::NotDistributor,
     );
-    refused(
-        s.token.try_set_distributor(&s.manager, &false),
-        PermissionError::ManagerIsDistributor,
-    );
+    refused(s.token.try_set_distributor(&s.manager, &false), PermissionError::ManagerIsDistributor);
 }
 
 #[test]
@@ -288,13 +299,17 @@ fn the_pool_admin_can_take_locked_shares_back() {
 #[test]
 fn the_limit_of_investors_holds_on_every_path() {
     let e = Env::default();
-    let s = setup_with(&e, 0, 2);
+    let s = setup_with(&e, 0, 3);
     let (a, b) = (s.approved(), s.approved());
-    // The manager and the pool hold without taking a place.
+    // The pool holds without taking a place; the manager takes one (M-2 a).
     s.token.mint(&s.manager, &100);
-    s.token.transfer(&s.holder, &s.pool, &100);
-    s.token.transfer(&s.holder, &a, &100);
     assert_eq!(s.token.holder_count(), 2);
+    s.token.transfer(&s.manager, &s.holder, &100);
+    assert_eq!(s.token.holder_count(), 1);
+    s.token.transfer(&s.holder, &s.pool, &100);
+    s.token.transfer(&s.holder, &s.manager, &100);
+    s.token.transfer(&s.holder, &a, &100);
+    assert_eq!(s.token.holder_count(), 3);
 
     refused(s.token.try_transfer(&s.holder, &b, &1), PermissionError::TooManyHolders);
     refused(s.token.try_mint(&b, &1), PermissionError::TooManyHolders);
@@ -303,16 +318,16 @@ fn the_limit_of_investors_holds_on_every_path() {
 
     // Selling everything hands the place over.
     s.token.transfer(&a, &b, &100);
-    assert_eq!(s.token.holder_count(), 2);
+    assert_eq!(s.token.holder_count(), 3);
     s.token.transfer(&b, &b, &100);
-    assert_eq!(s.token.holder_count(), 2);
+    assert_eq!(s.token.holder_count(), 3);
 
-    // A distributor stops counting, and counts again when it stops being one.
+    // Naming or removing a distributor does not move the count (M-2 a).
     s.token.set_distributor(&b, &true);
-    assert_eq!(s.token.holder_count(), 1);
+    assert_eq!(s.token.holder_count(), 3);
     s.token.set_distributor(&b, &false);
     s.token.set_distributor(&b, &false);
-    assert_eq!(s.token.holder_count(), 2);
+    assert_eq!(s.token.holder_count(), 3);
 }
 
 // ── Wrapping a token that already exists ────────────────────────────────────
@@ -412,22 +427,56 @@ fn sweep_never_touches_the_backing() {
 // ── Creation ────────────────────────────────────────────────────────────────
 
 #[test]
-fn invalid_rules_are_refused() {
+fn valid_rules_are_set_in_the_deploy() {
     let e = Env::default();
     e.mock_all_auths();
     let a = Address::generate(&e);
-    let n = String::from_str(&e, "Pool Shares");
-    let backing = Some(Backing { underlying: a.clone(), lot_size: 0 });
-    for (r, b) in [(rules(MAX_LOCKUP + 1, 0), None), (rules(0, 0), backing)] {
-        let token = ParticipationTokenClient::new(&e, &e.register(ParticipationToken, ()));
-        refused(
-            token.try_initialize_permissioned(&a, &0, &n, &n, &a, &r, &b),
-            PermissionError::InvalidRules,
-        );
-    }
     let regime = Symbol::new(&e, "us_reg_d_506c_accredited");
     let r = Rules { regime: regime.clone(), lockup: MAX_LOCKUP, max_holders: 1 };
-    assert_eq!(create(&e, &a, &a, &r, &None).rules().unwrap().regime, regime);
+    let token = create(&e, &a, &a, &r, &None);
+    assert_eq!(token.rules().unwrap().regime, regime);
+    assert_eq!(token.manager(), Some(a.clone()));
+    assert!(token.is_distributor(&a));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #105)")]
+fn a_lockup_too_long_is_refused() {
+    let e = Env::default();
+    let a = Address::generate(&e);
+    create(&e, &a, &a, &rules(MAX_LOCKUP + 1, 0), &None);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #105)")]
+fn an_empty_lot_is_refused() {
+    let e = Env::default();
+    let a = Address::generate(&e);
+    create(&e, &a, &a, &rules(0, 0), &Some(Backing { underlying: a.clone(), lot_size: 0 }));
+}
+
+/// Rules without a manager would be a permissioned token nobody manages.
+#[test]
+#[should_panic(expected = "Error(Contract, #105)")]
+fn rules_need_a_manager() {
+    let e = Env::default();
+    let a = Address::generate(&e);
+    let n = String::from_str(&e, "Pool Shares");
+    let args = (a, 0u32, n.clone(), n, None::<Address>, Some(rules(0, 0)), None::<Backing>);
+    e.register(ParticipationToken, args);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #105)")]
+fn a_backing_needs_rules() {
+    let e = Env::default();
+    let a = Address::generate(&e);
+    let n = String::from_str(&e, "Pool Shares");
+    let backing = Some(Backing { underlying: a.clone(), lot_size: 1 });
+    e.register(
+        ParticipationToken,
+        (a, 0u32, n.clone(), n, None::<Address>, None::<Rules>, backing),
+    );
 }
 
 #[test]
@@ -435,9 +484,7 @@ fn open_token_stays_open_forever() {
     let e = Env::default();
     e.mock_all_auths();
     let (pool, a, b) = (Address::generate(&e), Address::generate(&e), Address::generate(&e));
-    let token = ParticipationTokenClient::new(&e, &e.register(ParticipationToken, ()));
-    let n = String::from_str(&e, "Pool Shares");
-    token.initialize(&pool, &0, &n, &n);
+    let token = create_open(&e, &pool);
     token.mint(&a, &10);
     token.transfer(&a, &b, &10);
     token.burn(&b, &1);
@@ -445,13 +492,164 @@ fn open_token_stays_open_forever() {
     assert_eq!(token.manager(), None);
     assert_eq!(token.rules(), None);
     assert!(token.is_allowed(&a));
-    refused(
-        token.try_set_approval(&a, &vec![&e, a.clone()], &0),
-        PermissionError::NotPermissioned,
-    );
+    refused(token.try_set_approval(&a, &vec![&e, a.clone()], &0), PermissionError::NotPermissioned);
     refused(token.try_set_manager(&a), PermissionError::NotPermissioned);
     refused(token.try_sweep(&a), PermissionError::NotPermissioned);
-    assert!(token
-        .try_initialize_permissioned(&pool, &0, &n, &n, &a, &rules(0, 0), &None)
-        .is_err());
+    // There is no `initialize` left to call: what the deploy set is final.
+}
+
+// ── AUDIT 2026-12 (sessions-claude-cli/2026-12-17_auditoria-permissioned-pools.md) ──
+//
+// The first three were PoCs that passed against 04bd42b; they now demand the fix.
+
+/// M-2 (a). Was `poc_audit_distributors_escape_max_holders`: ten distributors
+/// held shares while `holder_count` stayed at 1 with `max_holders = 1`.
+#[test]
+fn audit_m2_distributors_count_for_max_holders() {
+    let e = Env::default();
+    let s = setup_with(&e, 0, 1);
+    let a = s.approved();
+    refused(s.token.try_transfer(&s.holder, &a, &10), PermissionError::TooManyHolders);
+    let d = Address::generate(&e);
+    s.token.set_distributor(&d, &true);
+    refused(s.token.try_mint(&d, &5), PermissionError::TooManyHolders);
+    refused(s.token.try_transfer(&s.holder, &d, &5), PermissionError::TooManyHolders);
+    refused(s.token.try_mint(&s.manager, &5), PermissionError::TooManyHolders);
+    assert_eq!(s.token.holder_count(), 1);
+
+    // A holder named distributor keeps its place, and the place is still taken.
+    s.token.set_distributor(&s.holder, &true);
+    assert_eq!(s.token.holder_count(), 1);
+    refused(s.token.try_transfer(&s.holder, &d, &5), PermissionError::TooManyHolders);
+    // Selling everything frees it, whoever sells.
+    s.token.transfer(&s.holder, &d, &1000);
+    assert_eq!(s.token.holder_count(), 1);
+}
+
+/// M-2 (b). Was `poc_audit_distributor_frees_an_investors_lockup`: naming the
+/// investor distributor let it move its 1000 locked shares.
+#[test]
+fn audit_m2_naming_a_distributor_keeps_its_lockup() {
+    let e = Env::default();
+    let s = setup_with(&e, 365 * DAY, 0);
+    let other = Address::generate(&e);
+    s.token.set_distributor(&other, &true);
+    refused(s.token.try_transfer(&s.holder, &other, &1), PermissionError::SharesLocked);
+
+    s.token.set_distributor(&s.holder, &true);
+    assert_eq!(s.token.locked_of(&s.holder), 1000);
+    refused(s.token.try_transfer(&s.holder, &other, &1), PermissionError::SharesLocked);
+    refused(s.token.try_transfer(&s.holder, &s.pool, &1), PermissionError::SharesLocked);
+    refused(s.token.try_burn(&s.holder, &1), PermissionError::SharesLocked);
+
+    // What a distributor receives is not locked, what it hands out is.
+    s.token.mint(&other, &300);
+    assert_eq!(s.token.locked_of(&other), 0);
+    let investor = s.approved();
+    s.token.transfer(&other, &investor, &100);
+    assert_eq!(s.token.locked_of(&investor), 100);
+
+    // Its old lots end on their own date, distributor or not.
+    e.ledger().set_timestamp((1_000 + 365) * DAY);
+    assert_eq!(s.token.locked_of(&s.holder), 0);
+    s.token.transfer(&s.holder, &other, &1000);
+}
+
+/// M-2 (c). Removing a distributor can never leave more holders than the limit:
+/// they always counted, so the count does not jump when one is removed.
+#[test]
+fn audit_m2_removing_a_distributor_never_breaks_the_limit() {
+    let e = Env::default();
+    let s = setup_with(&e, 0, 2);
+    let d = Address::generate(&e);
+    s.token.set_distributor(&d, &true);
+    s.token.mint(&d, &50);
+    assert_eq!(s.token.holder_count(), 2);
+    // The pool's mint approves the wallet, and the limit still stops it.
+    refused(s.token.try_mint(&Address::generate(&e), &1), PermissionError::TooManyHolders);
+    let third = s.approved();
+    refused(s.token.try_transfer(&d, &third, &1), PermissionError::TooManyHolders);
+    s.token.set_distributor(&d, &false);
+    assert_eq!(s.token.holder_count(), 2);
+    refused(s.token.try_transfer(&s.holder, &third, &1), PermissionError::TooManyHolders);
+}
+
+/// B-3. The approvals a distributor gave die with it; the issuer's survive a
+/// handover of the manager.
+#[test]
+fn audit_b3_disabling_a_distributor_voids_its_approvals() {
+    let e = Env::default();
+    let s = setup(&e);
+    let (d, client) = (Address::generate(&e), Address::generate(&e));
+    s.token.set_distributor(&d, &true);
+    s.token.set_approval(&d, &vec![&e, client.clone()], &NO_EXPIRY);
+    assert!(s.token.is_allowed(&client));
+    s.token.transfer(&s.holder, &client, &10);
+
+    s.token.set_distributor(&d, &false);
+    assert!(!s.token.is_allowed(&client));
+    refused(s.token.try_transfer(&s.holder, &client, &10), PermissionError::RecipientNotAllowed);
+    refused(s.token.try_mint(&client, &10), PermissionError::RecipientNotAllowed);
+    // It can still leave with what it has.
+    s.token.transfer(&client, &s.holder, &10);
+    // The issuer takes the wallet over.
+    s.approve(&client, NO_EXPIRY);
+    s.token.transfer(&s.holder, &client, &10);
+
+    // A new manager keeps the old one's approvals (the cap table among them).
+    let next = Address::generate(&e);
+    s.token.set_manager(&next);
+    assert!(s.token.is_allowed(&s.holder) && s.token.is_allowed(&client));
+    s.token.transfer(&client, &s.holder, &10);
+}
+
+/// B-5. A count out of step with the balances is refused with its own error
+/// instead of an overflow panic. Was `poc_audit_holder_count_underflow_panics`
+/// (control: no public path desyncs it); the desync is forced in storage here.
+#[test]
+fn audit_b5_holder_count_out_of_sync_is_an_error() {
+    let e = Env::default();
+    let s = setup_with(&e, 0, 0);
+    s.token.burn(&s.holder, &400);
+    assert_eq!(s.token.holder_count(), 1);
+    s.token.clawback(&s.holder, &100);
+    assert_eq!(s.token.holder_count(), 1);
+
+    e.as_contract(&s.token.address, || e.storage().instance().set(&DataKey::HolderCount, &0u32));
+    let a = s.approved();
+    refused(s.token.try_transfer(&s.holder, &a, &500), PermissionError::HolderCountOutOfSync);
+    refused(s.token.try_burn(&s.holder, &500), PermissionError::HolderCountOutOfSync);
+    refused(s.token.try_clawback(&s.holder, &500), PermissionError::HolderCountOutOfSync);
+    e.as_contract(&s.token.address, || e.storage().instance().set(&DataKey::HolderCount, &1u32));
+    s.token.burn(&s.holder, &500);
+    assert_eq!(s.token.holder_count(), 0);
+}
+
+/// B-6. No approval born expired and no batch bigger than the back-end's.
+#[test]
+fn audit_b6_set_approval_checks_until_and_size() {
+    let e = Env::default();
+    let s = setup(&e);
+    let now = e.ledger().timestamp();
+    let one = vec![&e, Address::generate(&e)];
+    refused(
+        s.token.try_set_approval(&s.manager, &one, &(now - 1)),
+        PermissionError::ApprovalInThePast,
+    );
+    refused(s.token.try_set_approval(&s.manager, &one, &1), PermissionError::ApprovalInThePast);
+    s.token.set_approval(&s.manager, &one, &now);
+    assert!(s.token.is_allowed(&one.get(0).unwrap()));
+    s.token.set_approval(&s.manager, &one, &0);
+    assert!(!s.token.is_allowed(&one.get(0).unwrap()));
+
+    let mut many = vec![&e];
+    for _ in 0..MAX_APPROVALS {
+        many.push_back(Address::generate(&e));
+    }
+    s.token.set_approval(&s.manager, &many, &NO_EXPIRY);
+    many.push_back(Address::generate(&e));
+    refused(
+        s.token.try_set_approval(&s.manager, &many, &NO_EXPIRY),
+        PermissionError::TooManyAccounts,
+    );
 }

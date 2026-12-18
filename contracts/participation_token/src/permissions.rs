@@ -5,8 +5,12 @@
 //!  - manager: the issuer (the pool creator). Names distributors, approves and
 //!    removes anyone.
 //!  - distributor: sells for the issuer. Approves its own clients and can only
-//!    touch the approvals it gave. The manager counts as one.
-//!  - the pool (token admin): escrows the shares listed for sale.
+//!    touch the approvals it gave. The manager counts as one. What it hands to
+//!    an investor is locked, what it receives is not; it still counts for
+//!    `max_holders` and keeps the lots it had before being named (AUDIT 2026-12
+//!    M-2: naming distributors must not loosen the rules).
+//!  - the pool (token admin): escrows the shares listed for sale. The only
+//!    wallet that never counts as a holder.
 //!  - everybody else is an investor.
 
 use soroban_sdk::{
@@ -20,6 +24,8 @@ pub const NO_EXPIRY: u64 = u64::MAX;
 pub const MAX_LOCKUP: u64 = 5 * 365 * DAY;
 /// Keeps a wallet's lots far below the size limit of a ledger entry.
 pub const MAX_LOTS: u32 = 60;
+/// Wallets per `set_approval`, the same batch the back-end sends (MAX_BATCH).
+pub const MAX_APPROVALS: u32 = 50;
 
 /// Numbered away from the splitter's own errors (1..), because a refusal inside
 /// `buy_shares` surfaces through the splitter and the two must not be confused.
@@ -54,9 +60,18 @@ pub enum PermissionError {
     ManagerIsDistributor = 113,
     /// Burning a wrapped share would lose what backs it: use `unwrap`.
     UseUnwrap = 114,
+    /// The count of holders went out of step with the balances. Refused instead
+    /// of wrapping around, so a bug cannot open or close the limit by itself.
+    HolderCountOutOfSync = 115,
+    /// An approval must end now or later; 0 removes it.
+    ApprovalInThePast = 116,
+    /// Too many wallets in one `set_approval` (see MAX_APPROVALS).
+    TooManyAccounts = 117,
 }
 
-/// Fixed at creation, so nobody can loosen them after the sale.
+/// Fixed at creation, so nobody can loosen them after the sale. Naming or
+/// removing distributors changes neither the lockup of shares already held nor
+/// the limit of holders.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
 pub struct Rules {
@@ -64,7 +79,8 @@ pub struct Rules {
     pub regime: Symbol,
     /// Seconds an investor must wait to resell what the issuer sold it.
     pub lockup: u64,
-    /// Investors holding at the same time; 0 = no limit.
+    /// Wallets holding at the same time, distributors and the manager included
+    /// (only the pool's escrow is left out); 0 = no limit.
     pub max_holders: u32,
 }
 
@@ -102,6 +118,24 @@ fn write_holder_count(e: &Env, count: u32) {
     e.storage().instance().set(&DataKey::HolderCount, &count);
 }
 
+/// AUDIT 2026-12 B-5: a desync is an error of its own, not an overflow panic.
+fn add_holder(e: &Env, rules: &Rules) {
+    let count = read_holder_count(e)
+        .checked_add(1)
+        .unwrap_or_else(|| panic_with_error!(e, PermissionError::HolderCountOutOfSync));
+    if rules.max_holders != 0 && count > rules.max_holders {
+        panic_with_error!(e, PermissionError::TooManyHolders);
+    }
+    write_holder_count(e, count);
+}
+
+fn remove_holder(e: &Env) {
+    let count = read_holder_count(e)
+        .checked_sub(1)
+        .unwrap_or_else(|| panic_with_error!(e, PermissionError::HolderCountOutOfSync));
+    write_holder_count(e, count);
+}
+
 pub fn read_approval(e: &Env, account: &Address) -> Option<Approval> {
     let key = DataKey::Approval(account.clone());
     let approval = e.storage().persistent().get(&key);
@@ -127,7 +161,8 @@ pub fn is_distributor(e: &Env, account: &Address) -> bool {
     yes
 }
 
-/// Distributors are not investors: they have no lockup and do not count.
+/// AUDIT 2026-12 M-2: being a distributor changes neither the count of holders
+/// (it counts like anybody else) nor the lots the wallet already had.
 pub fn write_distributor(e: &Env, account: &Address, enabled: bool, manager: &Address) {
     if is_distributor(e, account) != enabled {
         let key = DataKey::Distributor(account.clone());
@@ -136,10 +171,13 @@ pub fn write_distributor(e: &Env, account: &Address, enabled: bool, manager: &Ad
             bump_persistent(e, &key);
         } else {
             e.storage().persistent().remove(&key);
-        }
-        if read_balance(e, account) > 0 {
-            let count = read_holder_count(e);
-            write_holder_count(e, if enabled { count - 1 } else { count + 1 });
+            // M-2 (c). Distributors count, so this cannot happen today; it is
+            // here so that removing one can never be the step that breaks the limit.
+            if read_rules(e)
+                .is_some_and(|r| r.max_holders != 0 && read_holder_count(e) > r.max_holders)
+            {
+                panic_with_error!(e, PermissionError::TooManyHolders);
+            }
         }
         e.events().publish((symbol_short!("distrib"), account.clone()), enabled);
     }
@@ -148,11 +186,36 @@ pub fn write_distributor(e: &Env, account: &Address, enabled: bool, manager: &Ad
     }
 }
 
+/// A manager that handed the token over keeps its approvals alive: they were
+/// the issuer's decisions (the cap table minted by the pool among them), and a
+/// handover must not empty the list.
+pub fn write_former_manager(e: &Env, account: &Address) {
+    let key = DataKey::FormerManager(account.clone());
+    e.storage().persistent().set(&key, &true);
+    bump_persistent(e, &key);
+}
+
+/// AUDIT 2026-12 B-3: an approval is only as good as whoever gave it. Disabling
+/// a distributor voids every approval it gave; the manager (a distributor) and
+/// former managers stay valid.
+fn approver_active(e: &Env, by: &Address) -> bool {
+    if is_distributor(e, by) {
+        return true;
+    }
+    let key = DataKey::FormerManager(by.clone());
+    let yes = e.storage().persistent().has(&key);
+    if yes {
+        bump_persistent(e, &key);
+    }
+    yes
+}
+
 /// The pool is always allowed: the marketplace escrows listed shares in it.
 pub fn can_receive(e: &Env, to: &Address) -> bool {
     read_manager(e).is_none()
         || *to == read_admin(e)
-        || read_approval(e, to).is_some_and(|a| a.until >= e.ledger().timestamp())
+        || read_approval(e, to)
+            .is_some_and(|a| a.until >= e.ledger().timestamp() && approver_active(e, &a.by))
 }
 
 /// (amount, unlock time), oldest first: the lockup is the same for every lot.
@@ -167,9 +230,10 @@ fn read_lots(e: &Env, account: &Address) -> Vec<(i128, u64)> {
     }
 }
 
-/// Shares of `account` that cannot leave it yet.
+/// Shares of `account` that cannot leave it yet. A distributor gets no new lots
+/// but keeps the ones it had before being named (AUDIT 2026-12 M-2 b).
 pub fn locked_of(e: &Env, account: &Address) -> i128 {
-    if read_rules(e).is_none_or(|r| r.lockup == 0) || is_distributor(e, account) {
+    if read_rules(e).is_none_or(|r| r.lockup == 0) {
         return 0;
     }
     let now = e.ledger().timestamp();
@@ -217,11 +281,14 @@ fn write_escrowed(e: &Env, account: &Address, amount: i128) {
 /// Applies the rules to a movement, BEFORE the balances change. `from` is None
 /// when minting and `to` is None when burning.
 ///
-/// Locked: what an investor receives from the issuer's side (a mint or a
-/// distributor) and what it buys in the marketplace. The marketplace delivers
-/// from the pool's escrow and the token cannot tell whose listing it was, so
-/// every purchase there counts as bought from the issuer. A direct transfer
-/// between investors is not locked again.
+/// Every wallet but the pool counts as a holder and is held to its lots,
+/// distributors included (AUDIT 2026-12 M-2).
+///
+/// Locked: what an investor receives from the issuer's side (a mint, a
+/// distributor or the pool). The marketplace delivers from the pool's escrow
+/// and the token cannot tell whose listing it was, so every purchase there
+/// counts as bought from the issuer. A direct transfer between investors is not
+/// locked again, and a distributor never gets new lots.
 ///
 /// A seller who cancels gets its shares back unlocked: `Escrowed` remembers how
 /// many it had listed. Only unlocked shares can be listed and whoever buys them
@@ -238,17 +305,16 @@ pub fn before_move(e: &Env, from: Option<&Address>, to: Option<&Address>, amount
         return;
     }
     let pool = read_admin(e);
-    let investor = |a: &Address| *a != pool && !is_distributor(e, a);
-    let from_investor = from.filter(|a| investor(a));
+    let from_issuer = from.is_none_or(|a| *a == pool || is_distributor(e, a));
 
-    if let Some(from) = from_investor {
+    if let Some(from) = from.filter(|a| **a != pool) {
         let balance = read_balance(e, from);
         // Above the balance, `spend_balance` gives its own error.
         if amount <= balance && amount > balance - locked_of(e, from) {
             panic_with_error!(e, PermissionError::SharesLocked);
         }
         if amount == balance {
-            write_holder_count(e, read_holder_count(e) - 1);
+            remove_holder(e);
         }
         if rules.lockup > 0 && to == Some(&pool) {
             // The marketplace allows one listing per seller, so the previous is over.
@@ -256,15 +322,11 @@ pub fn before_move(e: &Env, from: Option<&Address>, to: Option<&Address>, amount
         }
     }
 
-    if let Some(to) = to.filter(|a| investor(a)) {
+    if let Some(to) = to.filter(|a| **a != pool) {
         if read_balance(e, to) == 0 {
-            let count = read_holder_count(e) + 1;
-            if rules.max_holders != 0 && count > rules.max_holders {
-                panic_with_error!(e, PermissionError::TooManyHolders);
-            }
-            write_holder_count(e, count);
+            add_holder(e, &rules);
         }
-        if rules.lockup > 0 && from_investor.is_none() {
+        if rules.lockup > 0 && from_issuer {
             let mut locked = amount;
             if from == Some(&pool) {
                 let escrowed = read_escrowed(e, to);
@@ -274,7 +336,7 @@ pub fn before_move(e: &Env, from: Option<&Address>, to: Option<&Address>, amount
                     locked -= returned;
                 }
             }
-            if locked > 0 {
+            if locked > 0 && !is_distributor(e, to) {
                 add_lot(e, to, locked, rules.lockup);
             }
         }
@@ -284,10 +346,10 @@ pub fn before_move(e: &Env, from: Option<&Address>, to: Option<&Address>, amount
 /// The pool admin takes shares back. It ignores the lockup: it is the same power
 /// the pool admin has in any pool whose shares are not locked for changes.
 pub fn before_clawback(e: &Env, from: &Address, amount: i128) {
-    if read_rules(e).is_none() || amount == 0 || *from == read_admin(e) || is_distributor(e, from) {
+    if read_rules(e).is_none() || amount == 0 || *from == read_admin(e) {
         return;
     }
     if amount == read_balance(e, from) {
-        write_holder_count(e, read_holder_count(e) - 1);
+        remove_holder(e);
     }
 }

@@ -42,11 +42,21 @@ fn setup_with(e: &Env, lockup: u64, max_holders: u32) -> Pool<'_> {
     let seller = Address::generate(e);
     let buyer = Address::generate(e);
 
-    let id = e.register(participation_token::ParticipationToken, ());
-    let shares = participation_token::ParticipationTokenClient::new(e, &id);
     let name = String::from_str(e, "Pool Shares");
     let rules = Rules { regime: symbol_short!("us_regd"), lockup, max_holders };
-    shares.initialize_permissioned(&address, &0, &name, &name, &admin, &rules, &None);
+    let id = e.register(
+        participation_token::ParticipationToken,
+        (
+            address.clone(),
+            0u32,
+            name.clone(),
+            name,
+            Some(admin.clone()),
+            Some(rules),
+            None::<Backing>,
+        ),
+    );
+    let shares = participation_token::ParticipationTokenClient::new(e, &id);
     splitter.init(
         &admin,
         &vec![
@@ -169,7 +179,8 @@ fn lockup_applies_to_the_cap_table_and_to_every_purchase() {
 #[test]
 fn a_full_pool_refuses_a_new_buyer() {
     let e = Env::default();
-    let p = setup_with(&e, 0, 1);
+    // The creator holds shares too, and counts (AUDIT 2026-12 M-2): admin + seller.
+    let p = setup_with(&e, 0, 2);
     p.approve(&p.buyer, NO_EXPIRY);
     p.splitter.list_shares_for_sale(&p.seller, &1000, &10, &p.pay.address);
     assert!(p.splitter.try_buy_shares(&p.buyer, &p.seller, &10).is_err());
@@ -178,7 +189,7 @@ fn a_full_pool_refuses_a_new_buyer() {
     // Selling the whole position frees the place.
     p.splitter.list_shares_for_sale(&p.seller, &6000, &10, &p.pay.address);
     p.splitter.buy_shares(&p.buyer, &p.seller, &6000);
-    assert_eq!(p.shares.holder_count(), 1);
+    assert_eq!(p.shares.holder_count(), 2);
 }
 
 /// The pool is created on top of a token that already exists, pays, and the
@@ -192,12 +203,14 @@ fn a_pool_that_wraps_an_existing_token() {
     let (asset, asset_admin, _) = create_reward_token(&e, &Address::generate(&e));
     asset_admin.mint(&admin, &20_000);
 
-    let id = e.register(participation_token::ParticipationToken, ());
-    let shares = participation_token::ParticipationTokenClient::new(&e, &id);
     let name = String::from_str(&e, "Wrapped");
     let rules = Rules { regime: symbol_short!("us_regs"), lockup: 0, max_holders: 0 };
     let backing = Some(Backing { underlying: asset.address.clone(), lot_size: 2 });
-    shares.initialize_permissioned(&address, &0, &name, &name, &admin, &rules, &backing);
+    let id = e.register(
+        participation_token::ParticipationToken,
+        (address.clone(), 0u32, name.clone(), name, Some(admin.clone()), Some(rules), backing),
+    );
+    let shares = participation_token::ParticipationTokenClient::new(&e, &id);
 
     let cap_table = vec![
         &e,

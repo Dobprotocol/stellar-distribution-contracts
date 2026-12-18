@@ -125,8 +125,9 @@ echo "  crowdfunding_v1:     $HASH_CF"
 # token de premio / de pago: implementa la interfaz SEP-41 completa.
 echo
 echo "[2] token de recompensa (TUSD)..."
-TUSD=$(stellar contract deploy --wasm-hash "$HASH_PT" --source $SRC --network $NET 2>/dev/null | tail -1)
-must "TUSD initialize" "$TUSD" $SRC initialize --admin "$ADMIN" --decimal 0 --name TUSD --symbol TUSD
+# Desde pt-v0.5.0 los argumentos de creacion van al constructor, en el deploy.
+TUSD=$(stellar contract deploy --wasm-hash "$HASH_PT" --source $SRC --network $NET -- \
+    --admin "$ADMIN" --decimal 0 --name TUSD --symbol TUSD 2>/dev/null | tail -1)
 must "mint a admin"    "$TUSD" $SRC mint --to "$ADMIN" --amount 1000000
 must "mint a sh1"      "$TUSD" $SRC mint --to "$SH1" --amount 1000000
 echo "  TUSD: $TUSD"
@@ -149,8 +150,8 @@ check "el supply no se movio" "$RES" "$SUP_BEFORE"
 echo
 echo "[4] desplegando splitter V2 + su token de participacion..."
 SPLITTER=$(stellar contract deploy --wasm-hash "$HASH_SPLITTER" --source $SRC --network $NET 2>/dev/null | tail -1)
-PT=$(stellar contract deploy --wasm-hash "$HASH_PT" --source $SRC --network $NET 2>/dev/null | tail -1)
-must "PT initialize (admin = splitter)" "$PT" $SRC initialize --admin "$SPLITTER" --decimal 0 --name POOL --symbol POOL
+PT=$(stellar contract deploy --wasm-hash "$HASH_PT" --source $SRC --network $NET -- \
+    --admin "$SPLITTER" --decimal 0 --name POOL --symbol POOL 2>/dev/null | tail -1)
 echo "  splitter: $SPLITTER"
 echo "  pt:       $PT"
 

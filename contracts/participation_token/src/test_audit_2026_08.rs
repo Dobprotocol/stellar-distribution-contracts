@@ -27,18 +27,23 @@ extern crate std;
 
 use soroban_sdk::{testutils::Address as _, Address, Env, String};
 
-use crate::{ParticipationToken, ParticipationTokenClient};
+use crate::{Backing, ParticipationToken, ParticipationTokenClient, Rules};
 
 fn setup(e: &Env) -> (ParticipationTokenClient<'_>, Address, Address, Address) {
     let admin = Address::generate(e);
-    let id = e.register(ParticipationToken, ());
-    let client = ParticipationTokenClient::new(e, &id);
-    client.initialize(
-        &admin,
-        &0,
-        &String::from_str(e, "Pool Shares"),
-        &String::from_str(e, "SHARE"),
+    let id = e.register(
+        ParticipationToken,
+        (
+            admin.clone(),
+            0u32,
+            String::from_str(e, "Pool Shares"),
+            String::from_str(e, "SHARE"),
+            None::<Address>,
+            None::<Rules>,
+            None::<Backing>,
+        ),
     );
+    let client = ParticipationTokenClient::new(e, &id);
     let victim = Address::generate(e);
     let attacker = Address::generate(e);
     client.mint(&victim, &6000);
