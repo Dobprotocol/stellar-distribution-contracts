@@ -32,7 +32,7 @@ run() {
         OUT=$(stellar contract invoke --no-cache --fee 10000000 --id "$1" --source "$2" --network $NET -- "${@:3}" 2>&1); st=$?
         RES=$(printf '%s' "$OUT" | tail -1 | tr -d '"')
         [ $st -eq 0 ] && return 0
-        case "$OUT" in *timeout*|*Networking*|*"error sending request"*|*503*|*TxBadSeq*) sleep 6 ;; *) return $st ;; esac
+        case "$OUT" in *timeout*|*Networking*|*"error sending request"*|*503*|*TxBadSeq*|*"queue full"*) sleep 6 ;; *) return $st ;; esac
     done
     return $st
 }
@@ -59,7 +59,7 @@ for w in "$MA" "$AA" "$BA"; do must "fondear ${w:0:5}" "$USD" $M mint --to "$w" 
 # Cuentan todos los que tienen shares salvo la pool: emisor, A, B y su cliente.
 POOL=$(deploy $SPLITTER_HASH)
 TOK=$(deploy_token "$HASH" --admin "$POOL" --decimal 0 --name Pool --symbol POOL \
-    --manager "$MA" --rules '{"regime":"us_reg_d_506c","lockup":86400,"max_holders":4}')
+    --manager "\"$MA\"" --rules '{"regime":"us_reg_d_506c","lockup":86400,"max_holders":4}')
 check "token con reglas desplegado" "${TOK:0:1}" C
 must "init de la pool" "$POOL" $M init --admin "$MA" --mutable true --participation_token "$TOK" \
     --shares "[{\"shareholder\":\"$MA\",\"share\":\"10000\"}]"
@@ -105,7 +105,7 @@ check "activo existente desplegado" "${ASSET:0:1}" C
 must "el emisor tiene 60000" "$ASSET" $M mint --to "$MA" --amount 60000
 WPOOL=$(deploy $SPLITTER_HASH)
 WTOK=$(deploy_token "$HASH" --admin "$WPOOL" --decimal 0 --name WPool --symbol WPOOL \
-    --manager "$MA" --rules '{"regime":"us_reg_s","lockup":0,"max_holders":0}' --backing "{\"underlying\":\"$ASSET\",\"lot_size\":\"5\"}")
+    --manager "\"$MA\"" --rules '{"regime":"us_reg_s","lockup":0,"max_holders":0}' --backing "{\"underlying\":\"$ASSET\",\"lot_size\":\"5\"}")
 check "wrapper con reglas desplegado" "${WTOK:0:1}" C
 SH="[{\"shareholder\":\"$MA\",\"share\":\"8000\"},{\"shareholder\":\"$AA\",\"share\":\"2000\"}]"
 refused "init sin respaldo" 110 "$WPOOL" $M init --admin "$MA" --mutable true --participation_token "$WTOK" --shares "$SH"
